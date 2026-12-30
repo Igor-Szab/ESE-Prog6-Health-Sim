@@ -16,6 +16,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)  # For VS Code IntelliSense
 
 add_subdirectory(core)
+add_subdirectory(firmware/thermometer)
 add_subdirectory(app)
 
 enable_testing()

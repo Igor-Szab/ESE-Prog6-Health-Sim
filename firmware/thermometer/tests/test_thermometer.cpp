@@ -1,0 +1,333 @@
+#include "thermometer/Thermometer.hpp"
+
+#include "fakes/FakeDisplay.hpp"
+#include "fakes/FakeBuzzer.hpp"
+#include "fakes/FakeTrigger.hpp"
+#include "fakes/FakeConnection.hpp"
+
+#include <CppUTest/TestHarness.h>
+
+using namespace thermometer;
+
+/**
+ * @brief Test fixture for the thermometer firmware.
+ *
+ * Each test receives a new thermometer instance and
+ * independent fake hardware components.
+ */
+TEST_GROUP(ThermometerFirmware)
+{
+    FakeDisplay display;
+    FakeBuzzer buzzer;
+    FakeTrigger trigger;
+    FakeConnection connection;
+
+    Thermometer device{
+        display,
+        buzzer,
+        trigger,
+        connection
+    };
+
+    void setup() override
+    {
+        device.start();
+    }
+
+    void teardown() override
+    {
+        device.stop();
+    }
+
+    void pressTrigger()
+    {
+        trigger.pressed = true;
+        device.update();
+    }
+
+    void releaseTrigger()
+    {
+        trigger.pressed = false;
+        device.update();
+    }
+};
+
+/**
+ * Verify that the thermometer announces its connection
+ * and displays the ready screen during startup.
+ */
+TEST(ThermometerFirmware, StartupDisplaysReadyAndPublishesStatus)
+{
+    LONGS_EQUAL(1, display.readyCount);
+    LONGS_EQUAL(1, connection.statusCount);
+
+    CHECK_TRUE(connection.lastStatus);
+}
+
+/**
+ * Verify that shutdown publishes a disconnected status.
+ */
+TEST(ThermometerFirmware, StopPublishesDisconnectedStatus)
+{
+    device.stop();
+
+    CHECK_FALSE(connection.lastStatus);
+    LONGS_EQUAL(2, connection.statusCount);
+}
+
+/**
+ * Verify that body mode is selected by default.
+ */
+TEST(ThermometerFirmware, DefaultModeIsBody)
+{
+    CHECK_TRUE(
+        device.mode() == MeasurementMode::Body);
+}
+
+/**
+ * Verify that the measurement mode can be changed.
+ */
+TEST(ThermometerFirmware, CanSwitchToSurfaceMode)
+{
+    device.setMode(MeasurementMode::Surface);
+
+    CHECK_TRUE(
+        device.mode() == MeasurementMode::Surface);
+}
+
+/**
+ * A temperature command alone must not trigger
+ * a measurement.
+ */
+TEST(ThermometerFirmware, CommandDoesNotTriggerMeasurement)
+{
+    connection.addCommand(
+        MeasurementMode::Body,
+        37.2);
+
+    device.update();
+
+    LONGS_EQUAL(0, connection.measurementCount);
+    LONGS_EQUAL(0, display.temperatureCount);
+    LONGS_EQUAL(0, buzzer.beepCount);
+}
+
+/**
+ * A trigger press without an available temperature
+ * must not produce an invalid measurement.
+ */
+TEST(ThermometerFirmware, NoMeasurementWithoutTemperature)
+{
+    pressTrigger();
+
+    LONGS_EQUAL(0, connection.measurementCount);
+    LONGS_EQUAL(0, display.temperatureCount);
+    LONGS_EQUAL(0, buzzer.beepCount);
+}
+
+/**
+ * Verify that a body temperature is displayed,
+ * announced and published correctly.
+ */
+TEST(ThermometerFirmware, MeasuresBodyTemperature)
+{
+    connection.addCommand(
+        MeasurementMode::Body,
+        37.2);
+
+    device.update();
+
+    pressTrigger();
+
+    LONGS_EQUAL(1, display.measuringCount);
+    LONGS_EQUAL(1, display.temperatureCount);
+    LONGS_EQUAL(1, buzzer.beepCount);
+    LONGS_EQUAL(1, connection.measurementCount);
+
+    DOUBLES_EQUAL(
+        37.2,
+        display.lastTemperature,
+        0.001);
+
+    DOUBLES_EQUAL(
+        37.2,
+        connection.lastMeasurement,
+        0.001);
+
+    CHECK_TRUE(
+        connection.lastMeasurementMode
+        == MeasurementMode::Body);
+}
+
+/**
+ * Verify that surface mode uses the surface
+ * temperature supplied by the scenario engine.
+ */
+TEST(ThermometerFirmware, MeasuresSurfaceTemperature)
+{
+    device.setMode(MeasurementMode::Surface);
+
+    connection.addCommand(
+        MeasurementMode::Surface,
+        32.5);
+
+    device.update();
+
+    pressTrigger();
+
+    LONGS_EQUAL(1, connection.measurementCount);
+
+    DOUBLES_EQUAL(
+        32.5,
+        connection.lastMeasurement,
+        0.001);
+
+    CHECK_TRUE(
+        connection.lastMeasurementMode
+        == MeasurementMode::Surface);
+}
+
+/**
+ * Holding the button must only produce one measurement.
+ */
+TEST(ThermometerFirmware, HoldingTriggerDoesNotRepeatMeasurement)
+{
+    connection.addCommand(
+        MeasurementMode::Body,
+        37.0);
+
+    device.update();
+
+    pressTrigger();
+
+    device.update();
+    device.update();
+    device.update();
+
+    LONGS_EQUAL(1, connection.measurementCount);
+    LONGS_EQUAL(1, buzzer.beepCount);
+}
+
+/**
+ * Releasing and pressing the button again must
+ * produce another measurement.
+ */
+TEST(ThermometerFirmware, SecondPressProducesSecondMeasurement)
+{
+    connection.addCommand(
+        MeasurementMode::Body,
+        37.0);
+
+    device.update();
+
+    pressTrigger();
+    releaseTrigger();
+    pressTrigger();
+
+    LONGS_EQUAL(2, connection.measurementCount);
+    LONGS_EQUAL(2, buzzer.beepCount);
+}
+
+/**
+ * The most recently received temperature should
+ * be used when the trigger is pressed.
+ */
+TEST(ThermometerFirmware, UsesLatestReceivedTemperature)
+{
+    connection.addCommand(
+        MeasurementMode::Body,
+        36.5);
+
+    device.update();
+
+    connection.addCommand(
+        MeasurementMode::Body,
+        39.2);
+
+    device.update();
+
+    pressTrigger();
+
+    DOUBLES_EQUAL(
+        39.2,
+        connection.lastMeasurement,
+        0.001);
+}
+
+/**
+ * Body and surface temperatures must be stored
+ * independently.
+ */
+TEST(ThermometerFirmware, StoresBothModesIndependently)
+{
+    connection.addCommand(
+        MeasurementMode::Body,
+        38.5);
+
+    connection.addCommand(
+        MeasurementMode::Surface,
+        25.0);
+
+    device.update();
+    device.update();
+
+    pressTrigger();
+
+    DOUBLES_EQUAL(
+        38.5,
+        connection.lastMeasurement,
+        0.001);
+
+    releaseTrigger();
+
+    device.setMode(MeasurementMode::Surface);
+
+    pressTrigger();
+
+    DOUBLES_EQUAL(
+        25.0,
+        connection.lastMeasurement,
+        0.001);
+
+    LONGS_EQUAL(2, connection.measurementCount);
+}
+
+/**
+ * A body temperature must never be used as a
+ * replacement for a missing surface temperature.
+ */
+TEST(ThermometerFirmware, DoesNotUseTemperatureFromWrongMode)
+{
+    connection.addCommand(
+        MeasurementMode::Body,
+        37.5);
+
+    device.update();
+
+    device.setMode(MeasurementMode::Surface);
+
+    pressTrigger();
+
+    LONGS_EQUAL(0, connection.measurementCount);
+    LONGS_EQUAL(0, display.temperatureCount);
+}
+
+/**
+ * Verify that an incoming command can be processed
+ * during the same update as a trigger press.
+ */
+TEST(ThermometerFirmware, ProcessesCommandBeforeTrigger)
+{
+    connection.addCommand(
+        MeasurementMode::Body,
+        38.1);
+
+    pressTrigger();
+
+    LONGS_EQUAL(1, connection.measurementCount);
+
+    DOUBLES_EQUAL(
+        38.1,
+        connection.lastMeasurement,
+        0.001);
+}
