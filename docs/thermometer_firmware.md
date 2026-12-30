@@ -4,49 +4,42 @@
 
 The scenario engine supplies simulated temperatures. The nurse decides when to measure by pressing the trigger. A valid press produces one displayed temperature, one beep and one call to publish the measurement.
 
-**Verification on 30 December 2026** · Both CTest suites passed on Windows. The thermometer suite ran 25 tests and 56 checks using fake devices. The tests cover the controller through its C++ interfaces. MQTT delivery and physical hardware remain unverified.
+The controller captures a reading on a valid press and completes it on the first update at or after the configured delay. The 700 ms default is a simulation choice. The application must keep calling `update()` throughout the delay.
 
 ## 1. How a measurement works
 
-A command updates one of two stored values. It cannot trigger a reading by itself. Each call to `update()` processes at most one command before sampling the button, so a valid command and a press in the same update use the new value.
+Each update consumes at most one command before sampling the button. A body command and a press in the same update use the new body value if body mode is selected. An incoming command alone never starts a measurement.
 
 ```mermaid
 flowchart TD
-    A["update()"] --> B{"Running?"}
-    B -->|No| Z["Return"]
-    B -->|Yes| C["Read up to one command"]
-    C --> D{"Known mode and finite value?"}
-    D -->|Yes| E["Replace value for that mode"]
-    D -->|No command or invalid| F["Sample trigger"]
-    E --> F
-    F --> G{"Released to pressed?"}
-    G -->|No| H["Remember trigger level"]
-    G -->|Yes| I{"Selected mode has a value?"}
-    I -->|No| H
-    I -->|Yes| J["Show measuring and beep"]
-    J --> K["Display and publish the selected value"]
-    K --> H
-    H --> Z
+    A["Running update"] --> B["Process one available command"]
+    B --> C["Sample trigger and remember its level"]
+    C --> D{"Already measuring?"}
+    D -->|Yes| E{"Delay elapsed?"}
+    D -->|No| F{"New press and stored value?"}
+    F -->|Yes| G["Capture value, mode and Unix time"]
+    G --> H["Show measuring and start timer"]
+    H --> E
+    F -->|No| Z["Return"]
+    E -->|No| Z
+    E -->|Yes| I["Display result, beep and publish once"]
+    I --> Z
 ```
 
-### Example with a held button
+### Example with a changing scenario
 
-The table shows six consecutive updates in body mode. Each row represents one call to `update()`.
-
-| Update | Incoming command | Button | Stored body value | New publication |
-| --- | --- | --- | --- | --- |
-| 1 | Body 37.2 °C | Released | 37.2 °C | None |
-| 2 | None | Pressed | 37.2 °C | Body 37.2 °C |
-| 3 | Body 38.5 °C | Held | 38.5 °C | None |
-| 4 | Surface 25.0 °C | Held | 38.5 °C | None |
-| 5 | None | Released | 38.5 °C | None |
-| 6 | None | Pressed | 38.5 °C | Body 38.5 °C |
-
-The second button press reports 38.5 °C. The surface command updated its own slot. Switching to surface mode and pressing again after release would report 25.0 °C.
+| Elapsed time | Input | Controller response |
+| --- | --- | --- |
+| 0 ms | Body 37.2 °C and a new press | Capture 37.2 °C and the press timestamp |
+| 100 ms | Body 39.0 °C while held | Store 39.0 °C for a future press |
+| 699 ms | Held | Remain in Measuring |
+| 700 ms | Held | Display and publish 37.2 °C once |
+| 850 ms | Release | Keep the result visible |
+| 900 ms | Press | Start a new reading of 39.0 °C |
 
 ## 2. Class design
 
-[The controller](../firmware/thermometer/include/thermometer/Thermometer.hpp) receives four interface references through its constructor. The application owns the objects and must keep them alive as long as the controller uses them.
+[The controller](../firmware/thermometer/include/thermometer/Thermometer.hpp) receives five interface references through its constructor. The application owns the objects and must keep them alive as long as the controller uses them.
 
 ```mermaid
 classDiagram
@@ -58,6 +51,7 @@ classDiagram
         +setMode(MeasurementMode mode)
         +mode() MeasurementMode
         +isRunning() bool
+        +state() State
     }
     class IDisplay {
         <<interface>>
@@ -73,10 +67,17 @@ classDiagram
         <<interface>>
         +isPressed() bool
     }
+    class IClock {
+        <<interface>>
+        +milliseconds()
+        +unixSeconds()
+    }
+    Thermometer --> IClock
+    IClock <|.. FakeClock
     class IConnection {
         <<interface>>
         +receiveTemperatureCommand()
-        +publishMeasurement(double valueC, MeasurementMode mode)
+        +publishMeasurement(Measurement reading)
         +publishStatus(bool connected)
     }
     Thermometer --> IDisplay
@@ -91,6 +92,7 @@ classDiagram
 
 | Test double | What the test controls or observes |
 | --- | --- |
+| `FakeClock` | Elapsed milliseconds and Unix seconds can advance independently |
 | `FakeDisplay` | Ready, measuring and temperature call counts, plus the last displayed value |
 | `FakeBuzzer` | Number of beep requests |
 | `FakeTrigger` | Pressed or released input level |
@@ -100,16 +102,21 @@ Each fake implements the same interface as a future hardware or transport adapte
 
 ## 3. Current lifecycle
 
-The controller has two persistent operating states represented by `running_`. The measuring indication and the result occur within one update.
-
 ```mermaid
 stateDiagram-v2
     [*] --> Stopped
-    Stopped --> Running : start()
-    Running --> Stopped : stop()
-    Running --> Running : update()
-    Stopped --> Stopped : update() ignored
+    Stopped --> Ready : start()
+    Ready --> Measuring : Valid press
+    Measuring --> Result : Delay elapsed
+    Result --> Measuring : New valid press
+    Ready --> Stopped : stop()
+    Measuring --> Stopped : Cancel on stop()
+    Result --> Stopped : stop()
 ```
+
+The controller uses monotonic milliseconds for elapsed time. Unsigned subtraction tolerates one counter rollover for normal polling intervals. Unix seconds identify when the nurse pressed the trigger. A wall-clock correction cannot shorten the delay.
+
+A rising edge sampled while measuring is consumed, including on the update that completes a result. The nurse must release and press again. Stopping cancels any pending result.
 
 - **Startup.** Body is the initial mode. Starting samples the current trigger level, shows ready and publishes connected status. A button already held must be released before it can trigger a reading.
 - **Shutdown.** Stopping clears both stored temperatures and publishes disconnected status. The selected mode survives a restart. Calling start while running or stop while stopped has no effect.
@@ -132,9 +139,10 @@ sequenceDiagram
     T->>B: isPressed()
     B-->>T: true
     T->>D: showMeasuring()
-    T->>S: beep()
+    Note over T: Keep processing updates until the delay expires
     T->>D: showTemperature(37.2)
-    T->>C: publishMeasurement(37.2, Body)
+    T->>S: beep()
+    T->>C: publishMeasurement with original press time
 ```
 
 The connection interface returns no delivery acknowledgement. The tests can verify that the controller called it with the correct arguments. Broker delivery requires a separate integration test.
@@ -152,6 +160,8 @@ ctest --test-dir build/firmware-test --output-on-failure
 ```
 
 Check configuration and compilation before interpreting CTest results. A failed build can leave an older test executable in place.
+
+The following Windows results describe the earlier baseline at `865aa19`. Run the commands above again after applying the timing changes.
 
 | Verification | Recorded result |
 | --- | --- |
@@ -173,34 +183,10 @@ Check configuration and compilation before interpreting CTest results. A failed 
 
 [Controller source](../firmware/thermometer/src/Thermometer.cpp) · [Test cases](../firmware/thermometer/tests/test_thermometer.cpp) · [Test doubles](../firmware/thermometer/tests/fakes/) · [CTest registration](../tests/CMakeLists.txt)
 
-## 6. Proposed next step — non-blocking measurements
+## 6. Timing tests and integration
 
-The following design introduces a delay without blocking the application loop. It is separate from the behaviour covered by the 25 tests above.
+The suite now contains 30 cases. Five use the fake clock to exercise the exact deadline, a late update with a changed temperature and mode, a second press while busy, shutdown during measurement and counter rollover. No test needs a real sleep.
 
-```mermaid
-stateDiagram-v2
-    [*] --> Stopped
-    Stopped --> Ready : start()
-    Ready --> Measuring : Valid press
-    Measuring --> Result : Delay elapsed
-    Result --> Measuring : New valid press
-    Ready --> Stopped : stop()
-    Measuring --> Stopped : Cancel on stop()
-    Result --> Stopped : stop()
-```
+The application must supply an `IClock` implementation. The connection receives one `Measurement` with `valueC`, `mode` and `timestamp`. A future MQTT adapter should map it to `value`, `unit` (C), `mode` and `timestamp` on `scenario/devices/<ID>/event/measured`. See the [MQTT contract](mqtt_contract.md).
 
-Capture the mode, value and press timestamp together. Use a monotonic clock for the delay and Unix time for the event log. Allow incoming commands to update the next reading while the current one is pending.
-
-| Proposed test | Expected result |
-| --- | --- |
-| Advance a fake clock to just before the deadline | No measurement has been published |
-| Advance to the exact deadline | Exactly one result is displayed and published |
-| Change temperature or mode during the delay | The pending result keeps the original value and mode |
-| Press again while measuring | No second measurement is queued |
-| Stop during measurement and advance time | No cancelled result is published |
-
-### Planned MQTT boundary
-
-Follow the [project MQTT contract](mqtt_contract.md). The adapter will receive values on `scenario/devices/<ID>/command/body` and `command/surface` under the same prefix. A successful press should produce one `event/measured` message with value, unit, mode and timestamp. The current two-argument publication method needs an extension to carry the original press time through a delay.
-
-The hardware adapter must also handle switch bounce. Detecting a rising edge prevents repeats while a button stays high, but a bouncing switch can produce several edges.
+The host tests use fake hardware. Physical switch debouncing, MQTT delivery, temperature variation and fever indication remain separate work.

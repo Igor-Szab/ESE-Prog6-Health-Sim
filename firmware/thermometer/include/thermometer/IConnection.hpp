@@ -14,9 +14,7 @@ public:
     virtual std::optional<TemperatureCommand>
     receiveTemperatureCommand() = 0;
 
-    virtual void publishMeasurement(
-        double valueC,
-        MeasurementMode mode) = 0;
+    virtual void publishMeasurement(const Measurement& reading) = 0;
 
     virtual void publishStatus(bool connected) = 0;
 };

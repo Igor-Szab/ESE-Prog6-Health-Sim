@@ -1,6 +1,7 @@
 #pragma once
 
 #include "IBuzzer.hpp"
+#include "IClock.hpp"
 #include "IConnection.hpp"
 #include "IDisplay.hpp"
 #include "ITrigger.hpp"
@@ -30,7 +31,9 @@ public:
         IDisplay& display,
         IBuzzer& buzzer,
         ITrigger& trigger,
-        IConnection& connection);
+        IConnection& connection,
+        IClock& clock,
+        std::uint32_t delayMs = 700);
 
     /**
      * @brief Starts the thermometer and announces its availability.
@@ -63,10 +66,12 @@ public:
      * @brief Returns whether the thermometer is running.
      */
     bool isRunning() const;
+    State state() const { return state_; }
 
 private:
     void processCommand();
     void processTrigger();
+    void finishIfDue();
 
     std::optional<double> currentTemperature() const;
 
@@ -81,7 +86,11 @@ private:
     std::optional<double> surfaceTemperature_;
 
     bool previousTriggerState_{false};
-    bool running_{false};
+    IClock& clock_;
+    const std::uint32_t delayMs_;
+    State state_{State::Stopped};
+    Measurement pending_{};
+    std::uint32_t startedMs_{0};
 };
 
 } // namespace thermometer

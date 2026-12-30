@@ -32,12 +32,11 @@ public:
         return command;
     }
 
-    void publishMeasurement(
-        double valueC,
-        MeasurementMode mode) override
+    void publishMeasurement(const Measurement& reading) override
     {
-        lastMeasurement = valueC;
-        lastMeasurementMode = mode;
+        lastMeasurement = reading.valueC;
+        lastMeasurementMode = reading.mode;
+        lastTimestamp = reading.timestamp;
 
         ++measurementCount;
     }
@@ -67,6 +66,7 @@ public:
     int statusCount{0};
 
     double lastMeasurement{0.0};
+    std::int64_t lastTimestamp{0};
 
     MeasurementMode lastMeasurementMode{
         MeasurementMode::Body

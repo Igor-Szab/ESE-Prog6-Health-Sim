@@ -1,5 +1,6 @@
 #include "thermometer/Thermometer.hpp"
 
+#include "fakes/FakeClock.hpp"
 #include "fakes/FakeDisplay.hpp"
 #include "fakes/FakeBuzzer.hpp"
 #include "fakes/FakeTrigger.hpp"
@@ -17,6 +18,7 @@ using namespace thermometer;
  */
 TEST_GROUP(ThermometerFirmware)
 {
+    FakeClock timer;
     FakeDisplay display;
     FakeBuzzer buzzer;
     FakeTrigger trigger;
@@ -26,7 +28,9 @@ TEST_GROUP(ThermometerFirmware)
         display,
         buzzer,
         trigger,
-        connection
+        connection,
+        timer,
+        700
     };
 
     void setup() override
@@ -39,7 +43,19 @@ TEST_GROUP(ThermometerFirmware)
         device.stop();
     }
 
+    void advance(std::uint32_t ms)
+    {
+        timer.nowMs += ms;
+        device.update();
+    }
+
     void pressTrigger()
+    {
+        beginPress();
+        advance(700);
+    }
+
+    void beginPress()
     {
         trigger.pressed = true;
         device.update();
@@ -412,7 +428,8 @@ TEST(ThermometerFirmware, CannotMeasureBeforeStartup)
         localDisplay,
         localBuzzer,
         localTrigger,
-        localConnection
+        localConnection,
+        timer
     };
 
     localConnection.addCommand(
@@ -534,4 +551,79 @@ TEST(ThermometerFirmware, InvalidCommandPreservesLastValidTemperature)
         37.2,
         connection.lastMeasurement,
         0.001);
+}
+
+TEST(ThermometerFirmware, CompletesOnceAtDeadline)
+{
+    CHECK_TRUE(device.state() == State::Ready);
+    connection.addCommand(MeasurementMode::Body, 37.2);
+    beginPress();
+    CHECK_TRUE(device.state() == State::Measuring);
+    LONGS_EQUAL(1, display.measuringCount);
+    advance(699);
+    LONGS_EQUAL(0, connection.measurementCount);
+    LONGS_EQUAL(0, display.temperatureCount);
+    LONGS_EQUAL(0, buzzer.beepCount);
+    advance(1);
+    CHECK_TRUE(device.state() == State::Result);
+    advance(700);
+    LONGS_EQUAL(1, connection.measurementCount);
+    LONGS_EQUAL(1, buzzer.beepCount);
+}
+
+TEST(ThermometerFirmware, PreservesTriggerTimeModeAndValue)
+{
+    connection.addCommand(MeasurementMode::Body, 37.2);
+    beginPress();
+    timer.epoch += 10;
+    device.setMode(MeasurementMode::Surface);
+    connection.addCommand(MeasurementMode::Body, 39.0);
+    advance(100);
+    LONGS_EQUAL(0, connection.measurementCount);
+    advance(650);
+    LONGS_EQUAL(1700000000, connection.lastTimestamp);
+    CHECK_TRUE(connection.lastMeasurementMode == MeasurementMode::Body);
+    DOUBLES_EQUAL(37.2, connection.lastMeasurement, 0.001);
+    DOUBLES_EQUAL(37.2, display.lastTemperature, 0.001);
+    releaseTrigger();
+    device.setMode(MeasurementMode::Body);
+    pressTrigger();
+    DOUBLES_EQUAL(39.0, connection.lastMeasurement, 0.001);
+}
+
+TEST(ThermometerFirmware, IgnoresSecondPressWhileBusy)
+{
+    connection.addCommand(MeasurementMode::Body, 37.2);
+    beginPress();
+    advance(100);
+    releaseTrigger();
+    beginPress();
+    advance(600);
+    LONGS_EQUAL(1, connection.measurementCount);
+    advance(800);
+    LONGS_EQUAL(1, display.measuringCount);
+    LONGS_EQUAL(1, connection.measurementCount);
+}
+
+TEST(ThermometerFirmware, StopCancelsPendingResult)
+{
+    connection.addCommand(MeasurementMode::Body, 37.2);
+    beginPress();
+    device.stop();
+    CHECK_TRUE(device.state() == State::Stopped);
+    device.start();
+    advance(800);
+    LONGS_EQUAL(0, connection.measurementCount);
+    LONGS_EQUAL(0, buzzer.beepCount);
+}
+
+TEST(ThermometerFirmware, TimerSurvivesCounterRollover)
+{
+    timer.nowMs = std::numeric_limits<std::uint32_t>::max() - 300;
+    connection.addCommand(MeasurementMode::Body, 37.2);
+    beginPress();
+    advance(699);
+    LONGS_EQUAL(0, connection.measurementCount);
+    advance(1);
+    LONGS_EQUAL(1, connection.measurementCount);
 }
