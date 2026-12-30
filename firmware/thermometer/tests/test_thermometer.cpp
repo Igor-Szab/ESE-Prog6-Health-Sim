@@ -4,7 +4,7 @@
 #include "fakes/FakeBuzzer.hpp"
 #include "fakes/FakeTrigger.hpp"
 #include "fakes/FakeConnection.hpp"
-
+#include <limits>
 #include <CppUTest/TestHarness.h>
 
 using namespace thermometer;
@@ -328,6 +328,210 @@ TEST(ThermometerFirmware, ProcessesCommandBeforeTrigger)
 
     DOUBLES_EQUAL(
         38.1,
+        connection.lastMeasurement,
+        0.001);
+}
+
+/**
+ * Verify that the thermometer is running after startup.
+ */
+TEST(ThermometerFirmware, IsRunningAfterStartup)
+{
+    CHECK_TRUE(device.isRunning());
+}
+
+/**
+ * Verify that the thermometer stops correctly.
+ */
+TEST(ThermometerFirmware, IsNotRunningAfterShutdown)
+{
+    device.stop();
+
+    CHECK_FALSE(device.isRunning());
+}
+
+/**
+ * Repeated startup calls must not generate
+ * additional connection announcements.
+ */
+TEST(ThermometerFirmware, RepeatedStartDoesNotDuplicateStatus)
+{
+    device.start();
+    device.start();
+
+    LONGS_EQUAL(1, connection.statusCount);
+    LONGS_EQUAL(1, display.readyCount);
+}
+
+/**
+ * Repeated shutdown calls must not generate
+ * additional disconnection announcements.
+ */
+TEST(ThermometerFirmware, RepeatedStopDoesNotDuplicateStatus)
+{
+    device.stop();
+    device.stop();
+
+    LONGS_EQUAL(2, connection.statusCount);
+
+    CHECK_FALSE(connection.lastStatus);
+}
+
+/**
+ * A stopped thermometer must ignore trigger input.
+ */
+TEST(ThermometerFirmware, CannotMeasureWhileStopped)
+{
+    connection.addCommand(
+        MeasurementMode::Body,
+        37.5);
+
+    device.update();
+
+    device.stop();
+
+    pressTrigger();
+
+    LONGS_EQUAL(0, connection.measurementCount);
+    LONGS_EQUAL(0, buzzer.beepCount);
+    LONGS_EQUAL(0, display.temperatureCount);
+}
+
+/**
+ * A thermometer must ignore commands and trigger
+ * input before its first startup.
+ */
+TEST(ThermometerFirmware, CannotMeasureBeforeStartup)
+{
+    FakeDisplay localDisplay;
+    FakeBuzzer localBuzzer;
+    FakeTrigger localTrigger;
+    FakeConnection localConnection;
+
+    Thermometer inactiveDevice{
+        localDisplay,
+        localBuzzer,
+        localTrigger,
+        localConnection
+    };
+
+    localConnection.addCommand(
+        MeasurementMode::Body,
+        37.5);
+
+    localTrigger.pressed = true;
+
+    inactiveDevice.update();
+
+    CHECK_FALSE(inactiveDevice.isRunning());
+
+    LONGS_EQUAL(0, localConnection.measurementCount);
+    LONGS_EQUAL(0, localDisplay.temperatureCount);
+    LONGS_EQUAL(0, localBuzzer.beepCount);
+}
+
+/**
+ * Stored temperatures must be cleared during shutdown.
+ */
+TEST(ThermometerFirmware, RestartClearsStoredTemperature)
+{
+    connection.addCommand(
+        MeasurementMode::Body,
+        38.5);
+
+    device.update();
+
+    device.stop();
+    device.start();
+
+    pressTrigger();
+
+    LONGS_EQUAL(0, connection.measurementCount);
+}
+
+/**
+ * Holding the trigger during startup must not
+ * automatically perform a measurement.
+ */
+TEST(ThermometerFirmware, HeldTriggerDuringStartupIsIgnored)
+{
+    device.stop();
+
+    trigger.pressed = true;
+
+    device.start();
+
+    connection.addCommand(
+        MeasurementMode::Body,
+        37.2);
+
+    device.update();
+
+    LONGS_EQUAL(0, connection.measurementCount);
+
+    releaseTrigger();
+    pressTrigger();
+
+    LONGS_EQUAL(1, connection.measurementCount);
+}
+
+/**
+ * A NaN temperature must be rejected.
+ */
+TEST(ThermometerFirmware, RejectsNaNTemperature)
+{
+    connection.addCommand(
+        MeasurementMode::Body,
+        std::numeric_limits<double>::quiet_NaN());
+
+    device.update();
+
+    pressTrigger();
+
+    LONGS_EQUAL(0, connection.measurementCount);
+    LONGS_EQUAL(0, display.temperatureCount);
+}
+
+/**
+ * Infinite temperatures must be rejected.
+ */
+TEST(ThermometerFirmware, RejectsInfiniteTemperature)
+{
+    connection.addCommand(
+        MeasurementMode::Body,
+        std::numeric_limits<double>::infinity());
+
+    device.update();
+
+    pressTrigger();
+
+    LONGS_EQUAL(0, connection.measurementCount);
+}
+
+/**
+ * Invalid commands must not overwrite previously
+ * received valid temperatures.
+ */
+TEST(ThermometerFirmware, InvalidCommandPreservesLastValidTemperature)
+{
+    connection.addCommand(
+        MeasurementMode::Body,
+        37.2);
+
+    device.update();
+
+    connection.addCommand(
+        MeasurementMode::Body,
+        std::numeric_limits<double>::quiet_NaN());
+
+    device.update();
+
+    pressTrigger();
+
+    LONGS_EQUAL(1, connection.measurementCount);
+
+    DOUBLES_EQUAL(
+        37.2,
         connection.lastMeasurement,
         0.001);
 }
